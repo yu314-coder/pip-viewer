@@ -1,0 +1,12 @@
+# Build outputs
+pypi_tracker
+*.app/
+*.dSYM/
+
+# Local/generated files
+.DS_Store
+__pycache__/
+.venv/
+
+# Unrelated local experiments in this workspace
+cairometal/
