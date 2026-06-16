@@ -2,6 +2,9 @@
 pypi_tracker
 *.app/
 *.dSYM/
+dist/
+dmg-root/
+pip-viewer-web.zip
 
 # Local/generated files
 .DS_Store

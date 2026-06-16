@@ -8,6 +8,8 @@ const authorForm = document.querySelector("#author-form");
 const authorQuery = document.querySelector("#author-query");
 const authorLimit = document.querySelector("#author-limit");
 
+const CLICKHOUSE_URL = "https://sql-clickhouse.clickhouse.com/?user=demo";
+const DOWNLOADS_TABLE = "pypi.pypi_downloads_per_day_by_version_by_python_by_country";
 const formatNumber = new Intl.NumberFormat();
 
 function setStatus(message, type = "") {
@@ -117,11 +119,270 @@ function renderAuthorProjects(author, rows) {
 
 async function callNative(name, ...args) {
   const fn = window[name];
-  if (typeof fn !== "function") {
-    throw new Error("Native webview bridge is not available. Run the compiled app, not the HTML file directly.");
-  }
+  if (typeof fn !== "function") return null;
   const raw = await fn(...args);
   return typeof raw === "string" ? JSON.parse(raw) : raw;
+}
+
+async function callApi(name, ...args) {
+  const native = await callNative(name, ...args);
+  if (native) return native;
+  if (name === "nativeDefaults") return webDefaults();
+  if (name === "nativeAnalyze") return webAnalyze(JSON.parse(args[0]));
+  if (name === "nativeSearchAuthors") return webSearchAuthors(args[0], args[1]);
+  if (name === "nativeAuthorDetails") return webAuthorDetails(args[0], args[1]);
+  throw new Error(`Unknown API call: ${name}`);
+}
+
+function webDefaults() {
+  const end = new Date();
+  const start = new Date();
+  start.setDate(end.getDate() - 30);
+  return {
+    ok: true,
+    data: {
+      startDate: isoDate(start),
+      endDate: isoDate(end),
+      source: "ClickPy public ClickHouse",
+      runtime: "Web",
+    },
+  };
+}
+
+async function webAnalyze(payload) {
+  try {
+    const options = parsePackageOptions(payload);
+    const where = packageWhere(options);
+    const limit = options.limit;
+    const totalSql = `
+      SELECT sum(d.count) AS downloads
+      FROM ${DOWNLOADS_TABLE} AS d
+      WHERE ${where}
+      FORMAT JSONEachRow
+    `;
+    const countriesSql = `
+      SELECT ifNull(nullIf(c.name, ''), if(d.country_code = '', 'Unknown', d.country_code)) AS name,
+             sum(d.count) AS downloads
+      FROM ${DOWNLOADS_TABLE} AS d
+      LEFT JOIN pypi.countries AS c ON d.country_code = c.code
+      WHERE ${where}
+      GROUP BY name
+      ORDER BY downloads DESC
+      LIMIT ${limit}
+      FORMAT JSONEachRow
+    `;
+    const versionsSql = `
+      SELECT if(d.version = '', 'Unknown', d.version) AS name, sum(d.count) AS downloads
+      FROM ${DOWNLOADS_TABLE} AS d
+      WHERE ${where}
+      GROUP BY name
+      ORDER BY downloads DESC
+      LIMIT ${limit}
+      FORMAT JSONEachRow
+    `;
+    const pythonSql = `
+      SELECT if(d.python_minor = '', 'Unknown', d.python_minor) AS name, sum(d.count) AS downloads
+      FROM ${DOWNLOADS_TABLE} AS d
+      WHERE ${where}
+      GROUP BY name
+      ORDER BY downloads DESC
+      LIMIT ${limit}
+      FORMAT JSONEachRow
+    `;
+    const dailySql = `
+      SELECT toString(d.date) AS date, sum(d.count) AS downloads
+      FROM ${DOWNLOADS_TABLE} AS d
+      WHERE ${where}
+      GROUP BY d.date
+      ORDER BY d.date ASC
+      FORMAT JSONEachRow
+    `;
+    const matrixSql = `
+      SELECT ifNull(nullIf(c.name, ''), if(d.country_code = '', 'Unknown', d.country_code)) AS country,
+             if(d.version = '', 'Unknown', d.version) AS packageVersion,
+             if(d.python_minor = '', 'Unknown', d.python_minor) AS pythonVersion,
+             sum(d.count) AS downloads
+      FROM ${DOWNLOADS_TABLE} AS d
+      LEFT JOIN pypi.countries AS c ON d.country_code = c.code
+      WHERE ${where}
+      GROUP BY country, packageVersion, pythonVersion
+      ORDER BY downloads DESC
+      LIMIT ${limit}
+      FORMAT JSONEachRow
+    `;
+
+    const [totalRows, countries, packageVersions, pythonVersions, dailyDownloads, matrix] =
+      await Promise.all([
+        queryClickHouse(totalSql),
+        queryClickHouse(countriesSql),
+        queryClickHouse(versionsSql),
+        queryClickHouse(pythonSql),
+        queryClickHouse(dailySql),
+        queryClickHouse(matrixSql),
+      ]);
+
+    return {
+      ok: true,
+      data: {
+        package: options.package,
+        startDate: options.fullHistory ? "" : options.startDate,
+        endDate: options.fullHistory ? "" : options.endDate,
+        fullHistory: options.fullHistory,
+        totalDownloads: Number(totalRows[0]?.downloads || 0),
+        countries: normalizeRows(countries),
+        packageVersions: normalizeRows(packageVersions),
+        pythonVersions: normalizeRows(pythonVersions),
+        dailyDownloads: normalizeRows(dailyDownloads),
+        matrix: normalizeRows(matrix),
+      },
+    };
+  } catch (error) {
+    return errorResult(error);
+  }
+}
+
+async function webSearchAuthors(query, limitValue) {
+  try {
+    const needle = String(query || "").trim();
+    if (needle.length < 2) throw new Error("Type at least 2 characters to search authors.");
+    const limit = clampLimit(limitValue);
+    const sql = `
+      WITH author_projects AS (
+        SELECT author, lower(name) AS project, max(upload_time) AS latestUpload
+        FROM pypi.projects
+        WHERE author != '' AND positionCaseInsensitive(author, ${sqlString(needle)}) > 0
+        GROUP BY author, project
+      )
+      SELECT author AS name, count() AS projectCount, ifNull(sum(dl.count), 0) AS downloads,
+             toString(max(latestUpload)) AS latestUpload
+      FROM author_projects
+      LEFT JOIN pypi.pypi_downloads AS dl ON author_projects.project = dl.project
+      GROUP BY author
+      ORDER BY downloads DESC, projectCount DESC
+      LIMIT ${limit}
+      FORMAT JSONEachRow
+    `;
+    return { ok: true, data: { authors: normalizeRows(await queryClickHouse(sql)) } };
+  } catch (error) {
+    return errorResult(error);
+  }
+}
+
+async function webAuthorDetails(author, limitValue) {
+  try {
+    const selected = String(author || "").trim();
+    if (!selected) throw new Error("Select an author first.");
+    const limit = clampLimit(limitValue);
+    const sql = `
+      WITH latest AS (
+        SELECT lower(name) AS projectKey, anyLast(name) AS projectName,
+               argMax(summary, upload_time) AS summary,
+               argMax(version, upload_time) AS latestVersion,
+               argMax(requires_python, upload_time) AS requiresPython,
+               argMax(home_page, upload_time) AS homePage,
+               argMax(license, upload_time) AS license,
+               argMax(author_email, upload_time) AS authorEmail,
+               argMax(maintainer, upload_time) AS maintainer,
+               max(upload_time) AS latestUpload,
+               uniqExact(version) AS versionCount,
+               count() AS fileCount,
+               sum(size) AS totalFileBytes
+        FROM pypi.projects
+        WHERE author = ${sqlString(selected)}
+        GROUP BY projectKey
+      )
+      SELECT projectName AS name, summary, latestVersion, requiresPython, homePage, license,
+             authorEmail, maintainer, toString(latestUpload) AS latestUpload, versionCount,
+             fileCount, totalFileBytes, ifNull(dl.count, 0) AS downloads
+      FROM latest
+      LEFT JOIN pypi.pypi_downloads AS dl ON latest.projectKey = dl.project
+      ORDER BY downloads DESC, latestUpload DESC
+      LIMIT ${limit}
+      FORMAT JSONEachRow
+    `;
+    return {
+      ok: true,
+      data: { author: selected, projects: normalizeRows(await queryClickHouse(sql)) },
+    };
+  } catch (error) {
+    return errorResult(error);
+  }
+}
+
+async function queryClickHouse(sql) {
+  const response = await fetch(CLICKHOUSE_URL, {
+    method: "POST",
+    headers: { "Content-Type": "text/plain; charset=utf-8" },
+    body: sql,
+  });
+  const text = await response.text();
+  if (!response.ok) throw new Error(`ClickHouse rejected the query: ${text}`);
+  return text
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+}
+
+function parsePackageOptions(payload) {
+  const packageName = String(payload.package || "").trim().toLowerCase();
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(packageName)) {
+    throw new Error("Enter a valid PyPI package name.");
+  }
+  const fullHistory = Boolean(payload.fullHistory);
+  const startDate = String(payload.startDate || "").trim();
+  const endDate = String(payload.endDate || "").trim();
+  if (!fullHistory && (!startDate || !endDate)) {
+    throw new Error("Choose a start and end date, or enable full history.");
+  }
+  return {
+    package: packageName,
+    startDate,
+    endDate,
+    fullHistory,
+    limit: clampLimit(payload.limit),
+  };
+}
+
+function packageWhere(options) {
+  let where = `d.project = ${sqlString(options.package)}`;
+  if (!options.fullHistory) {
+    where += ` AND d.date BETWEEN toDate(${sqlString(options.startDate)}) AND toDate(${sqlString(options.endDate)})`;
+  }
+  return where;
+}
+
+function sqlString(value) {
+  return `'${String(value).replaceAll("\\", "\\\\").replaceAll("'", "\\'")}'`;
+}
+
+function clampLimit(value) {
+  const limit = Number.parseInt(value || "100", 10);
+  if (Number.isNaN(limit)) return 100;
+  return Math.max(10, Math.min(limit, 1000));
+}
+
+function normalizeRows(rows) {
+  return rows.map((row) => Object.fromEntries(
+    Object.entries(row).map(([key, value]) => [
+      key,
+      ["downloads", "projectCount", "versionCount", "fileCount", "totalFileBytes"].includes(key)
+        ? Number(value || 0)
+        : value,
+    ]),
+  ));
+}
+
+function errorResult(error) {
+  return {
+    ok: false,
+    error: error.message || String(error),
+    hint: "Try a shorter date range if the public demo service is busy.",
+  };
+}
+
+function isoDate(date) {
+  return date.toISOString().slice(0, 10);
 }
 
 function renderDownloadChart(rows) {
@@ -273,7 +534,7 @@ function escapeHtml(value) {
 
 async function loadDefaults() {
   try {
-    const result = await callNative("nativeDefaults");
+    const result = await callApi("nativeDefaults");
     if (!result.ok) {
       setStatus(result.error || "Could not load defaults.", "error");
       return;
@@ -303,7 +564,7 @@ form.addEventListener("submit", async (event) => {
   setStatus("Querying public ClickPy data. Full-history queries can take a while.");
 
   try {
-    const result = await callNative("nativeAnalyze", JSON.stringify(payload));
+    const result = await callApi("nativeAnalyze", JSON.stringify(payload));
     if (!result.ok) {
       const message = [result.error, result.hint].filter(Boolean).join(" ");
       setStatus(message, "error");
@@ -323,7 +584,7 @@ authorForm.addEventListener("submit", async (event) => {
   setBusy(true);
   setStatus("Searching authors.");
   try {
-    const result = await callNative("nativeSearchAuthors", authorQuery.value, authorLimit.value);
+    const result = await callApi("nativeSearchAuthors", authorQuery.value, authorLimit.value);
     if (!result.ok) {
       setStatus([result.error, result.hint].filter(Boolean).join(" "), "error");
       return;
@@ -345,7 +606,7 @@ async function loadAuthorDetails(author, selectedButton) {
   setBusy(true);
   setStatus(`Loading packages for ${author}.`);
   try {
-    const result = await callNative("nativeAuthorDetails", author, authorLimit.value);
+    const result = await callApi("nativeAuthorDetails", author, authorLimit.value);
     if (!result.ok) {
       setStatus([result.error, result.hint].filter(Boolean).join(" "), "error");
       return;

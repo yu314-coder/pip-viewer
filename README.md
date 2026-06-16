@@ -7,6 +7,9 @@ and uses a local HTML/CSS/JavaScript interface.
 The app queries the public ClickPy ClickHouse dataset directly. No API key,
 Google Cloud project, BigQuery account, or PyPI token is required.
 
+The same interface can also run as a static website because the ClickPy endpoint
+allows browser requests.
+
 ## Features
 
 - Track package downloads by country.
@@ -62,6 +65,15 @@ Open the app bundle:
 
 ```bash
 open "PyPI Download Tracker.app"
+```
+
+Use the web version by uploading the static files from `pip-viewer-web/` to any
+static website host:
+
+```text
+pip-viewer-web/index.html
+pip-viewer-web/app.js
+pip-viewer-web/styles.css
 ```
 
 ## Test
